@@ -262,7 +262,9 @@ npm run dev
 | `GET` | `/api/hostels` | List all 12 LPU hostels (`BH-1`–`BH-9`, `GH-1`–`GH-3`) with real LPU image paths & availability |
 | `GET` | `/api/applications` | Fetch all submitted student hostel applications |
 | `POST` | `/api/applications` | Submit a new hostel application with preferences & roommate IDs |
-| `POST` | `/api/allocations/run` | Trigger the 8-tier smart hostel & roommate allocation algorithm |
+| `POST` | `/api/allocations/preview` | Dry run of the 8-tier Smart Allocation Engine (no beds reserved; saved as a draft) |
+| `POST` | `/api/allocations/run` | Run the 8-tier smart hostel & roommate allocation engine (see `docs/SMART_ALLOCATION.md`) |
+| `GET` | `/api/allocations/drafts` | History of allocation previews and runs |
 | `POST` | `/api/friend-requests/send` | Send a roommate friend request by registration number |
 | `GET` | `/api/friend-requests/received/:rollNumber` | List incoming roommate requests for a student |
 | `PATCH` | `/api/friend-requests/:id/accept` | Accept a roommate request and form a booking group |

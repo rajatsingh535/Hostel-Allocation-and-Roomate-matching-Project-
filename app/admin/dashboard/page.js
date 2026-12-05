@@ -77,12 +77,38 @@ function StatusBadge({ status }) {
   return <span className={`status-badge ${cls}`}>{status}</span>;
 }
 
+// Which hostels this login manages (mirrors server/utils/wardenScope.js; the server enforces it).
+function readAdminScope() {
+  try {
+    const token = localStorage.getItem("lpu_admin_token") || "";
+    const payload = JSON.parse(atob(token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/")));
+    const id = String(payload.email || "").toLowerCase();
+    if (id === "warden_bh") return { gender: "Male", label: "Boys Hostels Warden" };
+    if (id === "warden_gh") return { gender: "Female", label: "Girls Hostels Warden" };
+  } catch (_) {}
+  return { gender: null, label: "Chief Warden" };
+}
+
+const REJECTION_REASONS = [
+  "Incomplete or incorrect application details",
+  "Hostel fee not paid",
+  "Documents not verified",
+  "No vacancy in the preferred hostels",
+  "Not eligible as per hostel policy",
+  "Duplicate application",
+  "Other",
+];
+
 export default function AdminDashboard() {
   const [tab, setTab]                   = useState("hostels");
   const [hostels, setHostels]           = useState(STATIC_HOSTELS);
   const [applications, setApplications] = useState(STATIC_APPLICATIONS);
 
   const [selectedHostel, setSelectedHostel] = useState(null);
+  const [selectedFloor, setSelectedFloor]   = useState(1);
+  const [adminScope, setAdminScope]         = useState({ gender: null, label: "Chief Warden" });
+  const [rejectTarget, setRejectTarget]     = useState(null); // application being rejected
+  const [rejectForm, setRejectForm]         = useState({ reason: "", note: "" });
   const [hostelRooms, setHostelRooms]       = useState([]);
   const [roomsLoading, setRoomsLoading]     = useState(false);
 
@@ -99,6 +125,14 @@ export default function AdminDashboard() {
       localStorage.removeItem("lpu_admin_token");
       localStorage.removeItem("lpu_admin_id");
       window.location.href = "/admin/login";
+      return;
+    }
+    const scope = readAdminScope();
+    setAdminScope(scope);
+    if (scope.gender) {
+      setHostels((prev) => prev.filter((h) => h.genderAllowed === scope.gender || h.genderAllowed === "Co-ed"));
+      setApplications((prev) => prev.filter((a) => !a.gender || a.gender === scope.gender));
+      setAddHostelForm((prev) => ({ ...prev, genderAllowed: scope.gender }));
     }
   }, []);
 
@@ -115,6 +149,11 @@ export default function AdminDashboard() {
   });
 
   const [submitting, setSubmitting]       = useState(false);
+  const [allocationOverview, setAllocationOverview] = useState(null);
+  const [overviewLoading, setOverviewLoading] = useState(false);
+  const [allowFallback, setAllowFallback] = useState(false);
+  const [selectedPlacement, setSelectedPlacement] = useState(null);
+  const [hostelSide, setHostelSide] = useState("Male"); // "Male" = Boys hostels, "Female" = Girls hostels
   const [toast, setToast]                 = useState(null);
   const [appStatusFilter, setAppStatusFilter] = useState("ALL");
   const [appSearch, setAppSearch]         = useState("");
@@ -229,7 +268,7 @@ export default function AdminDashboard() {
 
     const loadAll = () => {
       Promise.all([
-        fetch(`${API}/hostels`).then((r) => r.json()).catch(() => null),
+        fetch(`${API}/hostels`, { headers }).then((r) => r.json()).catch(() => null),
         fetch(`${API}/applications`, { headers }).then((r) => {
           if (r.status === 401 || r.status === 403) {
             localStorage.removeItem("lpu_admin_authenticated");
@@ -370,6 +409,7 @@ export default function AdminDashboard() {
   // ── Room CRUD ──
   const selectHostel = async (hostel) => {
     setSelectedHostel(hostel);
+    setSelectedFloor(1);
     setHostelRooms([]);
     setRoomsLoading(true);
     try {
@@ -489,14 +529,18 @@ export default function AdminDashboard() {
   };
 
   // ── Application actions ──
-  const updateAppStatus = async (app, status) => {
+  const updateAppStatus = async (app, status, extra = {}) => {
     try {
       const res = await fetch(`${API}/applications/${app._id}/status`, {
         method: "PATCH",
         headers: getAdminHeaders(true),
-        body: JSON.stringify({ status }),
+        body: JSON.stringify({ status, ...extra }),
       });
       const json = await res.json();
+      if (!res.ok) {
+        showToast(json.message || "Could not update the application.", "error");
+        return false;
+      }
       if (json.success && json.data) {
         setApplications((prev) => prev.map((a) => (a._id === app._id ? { ...a, ...json.data } : a)));
         if (status === "ALLOCATED" && json.emailNotification?.sent) {
@@ -517,9 +561,55 @@ export default function AdminDashboard() {
       setApplications((prev) => prev.map((a) => (a._id === app._id ? { ...a, status } : a)));
     }
     showToast(`${app.studentName}'s application marked as ${status}`);
+    return true;
+  };
+
+  const submitRejection = async (e) => {
+    e.preventDefault();
+    if (!rejectTarget || !rejectForm.reason) return;
+    if (rejectForm.reason === "Other" && !rejectForm.note.trim()) return;
+    const ok = await updateAppStatus(rejectTarget, "REJECTED", {
+      rejectionReason: rejectForm.reason,
+      rejectionNote: rejectForm.note.trim(),
+    });
+    if (ok !== false) setRejectTarget(null);
   };
 
   // ── Smart Allocation ──
+  const loadAllocationOverview = async (fallback = allowFallback) => {
+    setOverviewLoading(true);
+    try {
+      const res = await fetch(`${API}/allocations/overview?fallbackToAnyHostel=${fallback}`, { headers: getAdminHeaders() });
+      const data = await res.json();
+      if (data.success) {
+        setAllocationOverview(data.data);
+        setSelectedPlacement((prev) => {
+          const all = [...(data.data.allocated || []), ...(data.data.proposed || [])];
+          return all.some((x) => x.applicationId === prev) ? prev : all[0]?.applicationId || null;
+        });
+      }
+    } catch (error) {
+      console.error("Allocation overview error:", error);
+    }
+    setOverviewLoading(false);
+  };
+
+  // Room Management opens on the first hostel of this warden (BH-1 / GH-1), Floor 1.
+  useEffect(() => {
+    if (tab !== "rooms" || !hostels.length) return;
+    const stillVisible = selectedHostel && hostels.some((h) => h._id === selectedHostel._id);
+    if (!stillVisible) {
+      const first = [...hostels].sort((a, b) => String(a.code).localeCompare(String(b.code), undefined, { numeric: true }))[0];
+      if (first) selectHostel(first);
+    }
+    // eslint-disable-next-line
+  }, [tab, hostels]);
+
+  // Load the floor map as soon as the Smart Allocation tab opens.
+  useEffect(() => {
+    if (tab === "smart-allocation") loadAllocationOverview(allowFallback);
+  }, [tab, allowFallback]);
+
   const handleRunSmartAllocation = async () => {
     if (submitting) return;
     
@@ -538,12 +628,13 @@ export default function AdminDashboard() {
       const res = await fetch(`${API}/allocations/run`, {
         method: "POST",
         headers: getAdminHeaders(true),
-        body: JSON.stringify({})
+        body: JSON.stringify({ fallbackToAnyHostel: allowFallback })
       });
       
       const data = await res.json();
       
       if (data.success) {
+        loadAllocationOverview(allowFallback);
         const emailedCount = (data.data?.allocated || []).filter((x) => x.emailNotification?.sent).length;
         showToast(
           `Allocation complete! ${data.data.allocated.length} allocated (${emailedCount} approval email(s) sent), ${data.data.notAllocated.length} pending`,
@@ -562,15 +653,14 @@ export default function AdminDashboard() {
         
         // Reload hostels to see updated capacity
         try {
-          const hostelsRes = await fetch(`${API}/hostels`);
+          const hostelsRes = await fetch(`${API}/hostels`, { headers: getAdminHeaders() });
           const hostelsData = await hostelsRes.json();
           if (hostelsData.success) {
             setHostels(hostelsData.data);
           }
         } catch (_) {}
         
-        // Switch to applications tab to see results
-        setTab("applications");
+        // Results stay on the Smart Allocation tab (see the table below the button).
       } else {
         showToast(data.message || "Allocation failed", "error");
       }
@@ -613,7 +703,7 @@ export default function AdminDashboard() {
         <div className="flex items-center gap-3">
           <div className="hidden sm:flex items-center gap-2 px-3 py-1.5 rounded-full bg-orange-50 border border-orange-200/80 text-xs font-semibold text-orange-900">
             <span className="w-1.5 h-1.5 rounded-full bg-[var(--primary)] animate-pulse inline-block" />
-            Hostel Administrator
+            {adminScope.label}
           </div>
           <button
             type="button"
@@ -720,14 +810,23 @@ export default function AdminDashboard() {
           <div className="bg-white border border-[var(--border)] rounded-2xl p-6 shadow-sm">
             <div className="flex items-center justify-between mb-4">
               <h3 className="font-bold text-stone-900 text-sm">Allocation Progress</h3>
-              <span className="text-xs text-[var(--success)] font-semibold">+23% this week</span>
+              <span className="text-xs text-[var(--success)] font-semibold">Bed occupancy</span>
             </div>
             <div className="space-y-3">
-              {[
-                { label: "Boys Hostels (BH)",  value: 78, color: "bg-[var(--primary)]" },
-                { label: "Girls Hostels (GH)", value: 65, color: "bg-stone-500" },
-                { label: "AC Rooms",           value: 82, color: "bg-orange-400" },
-              ].map((item, i) => (
+              {(() => {
+                const pct = (list) => {
+                  const total = list.reduce((x, h) => x + (h.totalBeds || h.totalCapacity || 0), 0);
+                  const free = list.reduce((x, h) => x + (h.availableBeds ?? h.availableCapacity ?? 0), 0);
+                  return total ? Math.round(((total - free) / total) * 100) : 0;
+                };
+                const boys = hostels.filter((h) => h.genderAllowed === "Male");
+                const girls = hostels.filter((h) => h.genderAllowed === "Female");
+                return [
+                  boys.length  ? { label: "Boys Hostels (BH)",  value: pct(boys),  color: "bg-[var(--primary)]" } : null,
+                  girls.length ? { label: "Girls Hostels (GH)", value: pct(girls), color: "bg-stone-500" } : null,
+                  ...hostels.slice(0, adminScope.gender ? 3 : 0).map((h) => ({ label: `${h.code} · ${h.name}`, value: pct([h]), color: "bg-orange-400" })),
+                ].filter(Boolean);
+              })().map((item, i) => (
                 <div key={i}>
                   <div className="flex justify-between text-xs mb-1">
                     <span className="text-stone-600">{item.label}</span>
@@ -985,7 +1084,7 @@ export default function AdminDashboard() {
             <div className="lg:col-span-1 bg-white border border-[var(--border)] rounded-2xl p-4 h-fit shadow-sm">
               <h3 className="text-[11px] font-bold uppercase tracking-wider text-stone-400 mb-3">Select Hostel</h3>
               <div className="space-y-1 max-h-[60vh] overflow-y-auto pr-1">
-                {hostels.map((h) => (
+                {[...hostels].sort((a, b) => String(a.code).localeCompare(String(b.code), undefined, { numeric: true })).map((h) => (
                   <button
                     key={h._id}
                     onClick={() => selectHostel(h)}
@@ -1003,17 +1102,47 @@ export default function AdminDashboard() {
             </div>
 
             <div className="lg:col-span-3">
-              {selectedHostel ? (
+              {selectedHostel ? (() => {
+                const floors = [...new Set(hostelRooms.map((r) => Number(r.floor)))].sort((a, b) => a - b);
+                const activeFloor = floors.includes(selectedFloor) ? selectedFloor : floors[0];
+                const floorRooms = hostelRooms
+                  .filter((r) => Number(r.floor) === activeFloor)
+                  .sort((a, b) => String(a.roomNumber).localeCompare(String(b.roomNumber), undefined, { numeric: true }));
+                const floorFree = floorRooms.reduce((x, r) => x + (r.availableBeds || 0), 0);
+                return (
                 <div>
-                  <div className="flex items-center justify-between mb-6">
+                  <div className="flex items-center justify-between mb-5">
                     <div>
                       <h2 className="text-lg font-bold text-stone-900">{selectedHostel.code} — Rooms Inventory</h2>
-                      <p className="text-xs text-stone-500 mt-0.5">{selectedHostel.name} · {hostelRooms.length} rooms configured</p>
+                      <p className="text-xs text-stone-500 mt-0.5">
+                        {selectedHostel.name} · {hostelRooms.length} rooms on {floors.length} floors
+                        {activeFloor ? ` · Floor ${activeFloor}: ${floorRooms.length} rooms, ${floorFree} beds vacant` : ""}
+                      </p>
                     </div>
-                    <button onClick={() => { setAddRoomForm({ roomNumber: "", floor: "1", roomType: "Double", acType: "AC", totalBeds: "2", isPwDAccessible: false }); setShowAddRoom(true); }} className="btn-primary text-sm px-4 py-2.5 rounded-[10px]">
+                    <button onClick={() => { setAddRoomForm({ roomNumber: "", floor: String(activeFloor || 1), roomType: "Double", acType: "AC", totalBeds: "2", isPwDAccessible: false }); setShowAddRoom(true); }} className="btn-primary text-sm px-4 py-2.5 rounded-[10px]">
                       + Add Room to {selectedHostel.code}
                     </button>
                   </div>
+
+                  {floors.length > 0 && !roomsLoading && (
+                    <div className="flex flex-wrap gap-2 mb-5">
+                      {floors.map((f) => {
+                        const vacant = hostelRooms.filter((r) => Number(r.floor) === f).reduce((x, r) => x + (r.availableBeds || 0), 0);
+                        const active = f === activeFloor;
+                        return (
+                          <button
+                            key={f}
+                            type="button"
+                            onClick={() => setSelectedFloor(f)}
+                            className={`px-3.5 py-2 rounded-xl text-xs font-semibold border transition-colors ${active ? "bg-[var(--primary)] border-[var(--primary)] text-white shadow-sm" : "bg-white border-[var(--border)] text-stone-700 hover:border-orange-300 hover:bg-orange-50"}`}
+                          >
+                            Floor {f}
+                            <span className={`ml-1.5 font-normal ${active ? "text-orange-100" : vacant ? "text-[var(--success)]" : "text-stone-400"}`}>{vacant} vacant</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
 
                   {roomsLoading ? (
                     <div className="grid sm:grid-cols-2 md:grid-cols-3 gap-4">
@@ -1021,7 +1150,7 @@ export default function AdminDashboard() {
                         <div key={i} className="bg-stone-100 rounded-2xl h-32 animate-pulse" />
                       ))}
                     </div>
-                  ) : hostelRooms.length === 0 ? (
+                  ) : floorRooms.length === 0 ? (
                     <div className="text-center py-16 bg-white border border-[var(--border)] rounded-2xl">
                       <div className="w-10 h-10 mx-auto mb-3 rounded-full bg-stone-100 flex items-center justify-center">
                         <svg xmlns="http://www.w3.org/2000/svg" className="w-5 h-5 text-stone-400" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z" /></svg>
@@ -1031,7 +1160,7 @@ export default function AdminDashboard() {
                     </div>
                   ) : (
                     <div className="grid sm:grid-cols-2 md:grid-cols-3 gap-4">
-                      {hostelRooms.map((room) => (
+                      {floorRooms.map((room) => (
                         <div key={room._id} className="room-card flex flex-col justify-between">
                           <div>
                             <div className="flex items-start justify-between mb-2">
@@ -1065,7 +1194,8 @@ export default function AdminDashboard() {
                     </div>
                   )}
                 </div>
-              ) : (
+                );
+              })() : (
                 <div className="text-center py-20 bg-white border border-[var(--border)] rounded-2xl text-stone-400">
                   Select a hostel from the left panel to manage its rooms.
                 </div>
@@ -1159,6 +1289,12 @@ export default function AdminDashboard() {
                           ))}
                         </div>
                       )}
+                      {app.status === "REJECTED" && app.rejectionReason && (
+                        <p className="mt-3 text-xs text-red-700 bg-red-50 border border-red-100 rounded-lg px-3 py-2">
+                          <strong>Rejected:</strong> {app.rejectionReason}
+                          {app.rejectionNote ? <span className="text-red-600"> — {app.rejectionNote}</span> : null}
+                        </p>
+                      )}
                     </div>
                     <div className="flex items-center gap-2 flex-shrink-0 flex-wrap">
                       {app.status !== "UNDER_REVIEW" && app.status !== "ALLOCATED" && app.status !== "REJECTED" && (
@@ -1172,7 +1308,7 @@ export default function AdminDashboard() {
                         </button>
                       )}
                       {app.status !== "REJECTED" && app.status !== "ALLOCATED" && (
-                        <button onClick={() => updateAppStatus(app, "REJECTED")} className="text-xs font-semibold px-3.5 py-2 rounded-xl border border-red-100 bg-red-50 text-red-600 hover:bg-red-100 transition-colors">
+                        <button onClick={() => { setRejectTarget(app); setRejectForm({ reason: "", note: "" }); }} className="text-xs font-semibold px-3.5 py-2 rounded-xl border border-red-100 bg-red-50 text-red-600 hover:bg-red-100 transition-colors">
                           Reject
                         </button>
                       )}
@@ -1190,52 +1326,269 @@ export default function AdminDashboard() {
         )}
 
         {/* ══ TAB 4: SMART ALLOCATION ══ */}
-        {tab === "smart-allocation" && (
-          <div>
-            <div className="mb-6">
-              <h2 className="text-lg font-bold text-stone-900">Smart Allocation System</h2>
-              <p className="text-xs text-stone-500 mt-0.5">Automated preference-based room allocation with gender verification (BH for Boys, GH for Girls), friend grouping, and CGPA priority.</p>
-            </div>
+        {tab === "smart-allocation" && (() => {
+          const ov = allocationOverview || {};
+          const sum = ov.summary || {};
+          const allocatedList = ov.allocated || [];
+          const proposedList = ov.proposed || [];
+          const notAllocated = ov.notAllocated || [];
+          const buildings = ov.buildings || [];
+          const byId = Object.fromEntries([...allocatedList, ...proposedList].map((a) => [a.applicationId, a]));
+          const scope = ov.scope || {};
+          const sideView = scope.gender || hostelSide;
+          const sideOf = (b) => (b.genderAllowed === "Female" || /^GH/i.test(b.hostelCode) ? "Female" : "Male");
+          const visibleBuildings = buildings.filter((b) => sideOf(b) === sideView);
+          const idsIn = (list) => list.flatMap((b) => b.floors.flatMap((f) => f.rooms.flatMap((r) => r.slots.filter((x) => x.id).map((x) => x.id))));
+          const visibleIds = idsIn(visibleBuildings);
+          const sideCount = (side) => idsIn(buildings.filter((b) => sideOf(b) === side)).length;
+          const picked = visibleIds.includes(selectedPlacement) ? byId[selectedPlacement] : byId[visibleIds[0]] || null;
+          const initials = (name = "") => name.split(" ").filter(Boolean).slice(0, 2).map((w) => w[0]).join("").toUpperCase();
+          const ACCENT = "#E8590C";
+          const toPlace = proposedList.length;
 
-            <div className="grid md:grid-cols-3 gap-5 mb-8">
-              {[
-                { title: "Gender & Preference Matching", desc: "Recommends BH-1 to BH-9 to boys and GH-1 to GH-3 to girls, matching room and AC preferences", color: "bg-stone-50 border-stone-200" },
-                { title: "Friend Grouping",              desc: "Automatically groups students who requested to room together when all parties apply",             color: "bg-orange-50 border-orange-200" },
-                { title: "CGPA Priority",                desc: "Higher CGPA students get priority for premium rooms and first-choice allocations",                 color: "bg-stone-50 border-stone-200" },
-              ].map((s, i) => (
-                <div key={i} className={`card-glow p-6 ${s.color} border rounded-2xl`}>
-                  <div className="w-10 h-10 rounded-xl bg-white border border-stone-200 flex items-center justify-center font-black text-[var(--primary)] text-lg mb-3">{i + 1}</div>
-                  <h3 className="font-bold text-stone-900 text-sm mb-2">{s.title}</h3>
-                  <p className="text-xs text-stone-600 leading-relaxed">{s.desc}</p>
-                </div>
-              ))}
-            </div>
-
-            <div className="bg-white border border-[var(--border)] rounded-2xl p-6 shadow-sm mb-6">
-              <h3 className="font-bold text-stone-900 mb-4">Current Allocation Status</h3>
-              <div className="grid md:grid-cols-4 gap-4 mb-6">
-                {[
-                  { label: "Pending",   value: applications.filter(a => a.status === "SUBMITTED").length,    color: "text-amber-600"  },
-                  { label: "In Review", value: applications.filter(a => a.status === "UNDER_REVIEW").length, color: "text-blue-600"   },
-                  { label: "Allocated", value: applications.filter(a => a.status === "ALLOCATED").length,    color: "text-green-600"  },
-                  { label: "Rejected",  value: applications.filter(a => a.status === "REJECTED").length,     color: "text-red-600"    },
-                ].map((stat, i) => (
-                  <div key={i} className="bg-[var(--bg-alt)] rounded-xl p-4 text-center">
-                    <div className={`text-3xl font-black ${stat.color}`}>{stat.value}</div>
-                    <div className="text-xs text-stone-500 mt-1">{stat.label}</div>
-                  </div>
-                ))}
+          return (
+          <div className="font-sans text-stone-900">
+            {/* ── Top line ── */}
+            <div className="flex flex-wrap items-end justify-between gap-4 pb-5 border-b border-stone-300">
+              <div>
+                <p className="text-[11px] font-mono tracking-wider text-stone-500 mb-1">
+                  SMART ALLOCATION{scope.label ? ` · ${scope.label.toUpperCase()}` : ""}
+                </p>
+                <h2 className="text-2xl font-semibold tracking-tight">Room Allocation Plan</h2>
               </div>
-              <button
-                onClick={handleRunSmartAllocation}
-                disabled={submitting}
-                className="btn-primary w-full py-3.5 rounded-[10px] text-sm disabled:opacity-60"
-              >
-                {submitting ? "Running Allocation..." : "Run Smart Allocation Algorithm →"}
-              </button>
+              <div className="flex items-center gap-5">
+                <label className="flex items-center gap-2 text-sm text-stone-600 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={allowFallback}
+                    onChange={(e) => setAllowFallback(e.target.checked)}
+                    className="w-3.5 h-3.5 accent-stone-900"
+                  />
+                  Any hostel if full
+                </label>
+                <button
+                  onClick={handleRunSmartAllocation}
+                  disabled={submitting || toPlace === 0}
+                  className="px-4 py-2 rounded-md bg-stone-900 text-white text-sm hover:bg-stone-700 disabled:bg-stone-300 disabled:cursor-not-allowed"
+                >
+                  {submitting ? "Allocating…" : toPlace ? `Allocate ${toPlace} student${toPlace > 1 ? "s" : ""}` : "All allocated"}
+                </button>
+              </div>
             </div>
+
+            {!allocationOverview && (
+              <div className="py-16 text-center text-sm text-stone-500">{overviewLoading ? "Loading floor map…" : "Floor map unavailable — check that the server is running."}</div>
+            )}
+
+            {allocationOverview && (
+              <>
+                {/* ── Numbers ── */}
+                <div className="grid grid-cols-2 md:grid-cols-4 border-b border-stone-300">
+                  {[
+                    { k: "Students allocated", v: sum.allocated ?? 0 },
+                    { k: "Ready to allocate", v: sum.proposed ?? 0 },
+                    { k: "First choice met", v: sum.firstChoicePct != null ? `${sum.firstChoicePct}%` : "–" },
+                    { k: "Avg. roommate match", v: sum.averageCompatibility != null ? `${sum.averageCompatibility}%` : "–" },
+                  ].map((n, i) => (
+                    <div key={n.k} className={`py-4 ${i ? "md:pl-6 md:border-l border-stone-200" : ""}`}>
+                      <div className="text-3xl font-light font-mono tracking-tight">{n.v}</div>
+                      <div className="text-xs text-stone-500 mt-1">{n.k}</div>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-3 py-3 text-xs text-stone-500">
+                  <div className="flex flex-wrap items-center gap-4">
+                    <span className="flex items-center gap-1.5"><span className="w-3 h-3 rounded-[3px]" style={{ background: ACCENT }} /> Allocated</span>
+                    <span className="flex items-center gap-1.5"><span className="w-3 h-3 rounded-[3px] bg-white border border-dashed" style={{ borderColor: ACCENT }} /> Ready to allocate</span>
+                    <span className="flex items-center gap-1.5"><span className="w-3 h-3 rounded-[3px] bg-stone-400" /> Occupied</span>
+                    <span className="flex items-center gap-1.5"><span className="w-3 h-3 rounded-[3px] border border-stone-300 bg-white" /> Vacant</span>
+                  </div>
+                  <div className="flex items-center gap-3">
+                    {overviewLoading && <span>Updating…</span>}
+                    {!scope.gender && (
+                    <div className="inline-flex rounded-md border border-stone-300 bg-white p-0.5">
+                      {[
+                        { side: "Male", label: "Boys hostels" },
+                        { side: "Female", label: "Girls hostels" },
+                      ].map((o) => (
+                        <button
+                          key={o.side}
+                          type="button"
+                          onClick={() => setHostelSide(o.side)}
+                          className={`px-3 py-1 rounded-[5px] text-xs ${hostelSide === o.side ? "bg-stone-900 text-white" : "text-stone-600 hover:text-stone-900"}`}
+                        >
+                          {o.label} <span className={`font-mono ${hostelSide === o.side ? "text-stone-300" : "text-stone-400"}`}>{sideCount(o.side)}</span>
+                        </button>
+                      ))}
+                    </div>
+                    )}
+                  </div>
+                </div>
+
+                <div className="grid lg:grid-cols-[1fr_300px] gap-6 items-start">
+                  {/* ── Floor maps ── */}
+                  <div className="space-y-6 min-w-0">
+                    {visibleBuildings.length === 0 && (
+                      <div className="py-12 text-center text-sm text-stone-500 bg-white border border-stone-300 rounded-md">
+                        No students allocated or waiting in {sideView === "Female" ? "girls" : "boys"} hostels yet.
+                      </div>
+                    )}
+                    {visibleBuildings.map((b) => (
+                      <section key={b.hostelCode} className="bg-white border border-stone-300 rounded-md">
+                        <header className="flex items-center justify-between gap-3 px-4 pt-3 pb-2">
+                          <div className="flex items-baseline gap-3">
+                            <h3 className="text-lg font-semibold tracking-tight">{b.hostelCode}</h3>
+                            <span className="text-xs text-stone-500">{b.hostelName}</span>
+                          </div>
+                          {/* tiny building: one bar per floor, top floor first */}
+                          <div className="flex flex-col gap-[2px] p-[3px] border border-stone-300 rounded-[2px]" title={`Floors ${b.floors.map((f) => f.floor).join(", ")} of ${b.totalFloors}`}>
+                            {Array.from({ length: b.totalFloors || 0 }, (_, i) => b.totalFloors - i).map((fl) => (
+                              <span
+                                key={fl}
+                                className="block w-7 h-[3px] rounded-[1px]"
+                                style={{ background: b.floors.some((f) => f.floor === fl) ? ACCENT : "#e7e5e4" }}
+                              />
+                            ))}
+                          </div>
+                        </header>
+                        <div className="overflow-x-auto px-4 pb-4">
+                          {b.floors.map((f) => (
+                            <div key={f.floor} className="flex items-stretch border-t border-stone-200 first:border-t-0">
+                              <div className="w-10 shrink-0 py-2 font-mono text-[11px] text-stone-400">F{f.floor}</div>
+                              <div className="flex gap-1.5 py-2">
+                                {f.rooms.map((room) => {
+                                  const active = room.slots.some((x) => x.kind === "allocated" || x.kind === "proposed");
+                                  return (
+                                    <div
+                                      key={room.roomNumber}
+                                      title={`Room ${room.roomNumber} · ${room.acType}`}
+                                      className={`w-[58px] shrink-0 rounded-[4px] p-1.5 ${active ? "bg-orange-50/70 ring-1 ring-orange-200" : "bg-stone-50"}`}
+                                    >
+                                      <div className={`font-mono text-[10px] mb-1 ${active ? "text-stone-800" : "text-stone-400"}`}>
+                                        {room.roomNumber}{room.acType === "AC" ? <span className="text-sky-600"> ·ac</span> : null}
+                                      </div>
+                                      <div className="grid grid-cols-2 gap-1">
+                                        {room.slots.map((slot, i) => {
+                                          if (slot.kind === "allocated" || slot.kind === "proposed") {
+                                            const solid = slot.kind === "allocated";
+                                            return (
+                                              <button
+                                                key={i}
+                                                type="button"
+                                                onClick={() => setSelectedPlacement(slot.id)}
+                                                className={`h-[20px] rounded-[3px] text-[9px] font-semibold leading-none ${solid ? "text-white" : "bg-white border border-dashed"} ${selectedPlacement === slot.id ? "ring-2 ring-stone-900 ring-offset-1" : ""}`}
+                                                style={solid ? { background: ACCENT } : { borderColor: ACCENT, color: ACCENT }}
+                                              >
+                                                {initials(byId[slot.id]?.studentName)}
+                                              </button>
+                                            );
+                                          }
+                                          return (
+                                            <span
+                                              key={i}
+                                              className={`h-[20px] rounded-[3px] ${slot.kind === "occupied" ? "bg-stone-400" : "border border-stone-300 bg-white"}`}
+                                            />
+                                          );
+                                        })}
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </section>
+                    ))}
+                  </div>
+
+                  {/* ── Side panel ── */}
+                  <aside className="lg:sticky lg:top-24 space-y-6">
+                    <div className="bg-white border border-stone-300 rounded-md p-4">
+                      {picked ? (
+                        <>
+                          <div className="flex items-center gap-3">
+                            <span
+                              className={`w-10 h-10 shrink-0 rounded-full flex items-center justify-center text-sm font-semibold ${picked.status === "ALLOCATED" ? "text-white" : "bg-white border-2 border-dashed"}`}
+                              style={picked.status === "ALLOCATED" ? { background: ACCENT } : { borderColor: ACCENT, color: ACCENT }}
+                            >
+                              {initials(picked.studentName)}
+                            </span>
+                            <div className="min-w-0 flex-1">
+                              <div className="font-semibold truncate">{picked.studentName}</div>
+                              <div className="font-mono text-xs text-stone-500">{picked.studentRollNumber}</div>
+                            </div>
+                            <span className={`text-[11px] font-medium ${picked.status === "ALLOCATED" ? "text-emerald-700" : "text-amber-700"}`}>
+                              {picked.status === "ALLOCATED" ? "Allocated" : "Ready"}
+                            </span>
+                          </div>
+
+                          <div className="mt-4 font-mono text-sm">
+                            {picked.hostelCode} / {picked.roomNumber}
+                            {picked.bedNumber && picked.bedNumber !== "TBD" ? ` / Bed ${picked.bedNumber}` : ""}
+                          </div>
+                          <div className="text-xs text-stone-500">
+                            Floor {picked.floor} · {picked.acType} {picked.roomType}
+                            {picked.matchedBy === "FALLBACK" ? " · Fallback" : picked.preferencePriority ? ` · Choice ${picked.preferencePriority}` : ""}
+                          </div>
+
+                          {picked.compatibility != null && (
+                            <div className="mt-4">
+                              <div className="flex justify-between text-xs text-stone-500 mb-1">
+                                <span>Roommate match</span>
+                                <span className="font-mono text-stone-900">{picked.compatibility}%</span>
+                              </div>
+                              <div className="h-1 bg-stone-200 rounded-full overflow-hidden">
+                                <div className="h-full rounded-full" style={{ width: `${picked.compatibility}%`, background: ACCENT }} />
+                              </div>
+                            </div>
+                          )}
+
+                          {(picked.roommates || []).length > 0 && (
+                            <div className="mt-4">
+                              <div className="text-xs text-stone-500 mb-1">Sharing with</div>
+                              <div className="text-sm leading-relaxed">{picked.roommates.join(", ")}</div>
+                            </div>
+                          )}
+
+                          <ul className="mt-4 pt-3 border-t border-stone-200 space-y-1 text-xs text-stone-600">
+                            {(picked.reasons || []).map((reason, i) => <li key={i}>{reason}</li>)}
+                          </ul>
+                        </>
+                      ) : (
+                        <p className="text-sm text-stone-500">Select a bed to view the student&apos;s details.</p>
+                      )}
+                    </div>
+
+                    {notAllocated.length > 0 && (
+                      <div className="bg-white border border-stone-300 rounded-md overflow-hidden">
+                        <div className="flex items-center justify-between px-4 py-3 border-b border-stone-200 bg-red-50/60">
+                          <span className="text-sm font-semibold text-stone-900">Not allocated</span>
+                          <span className="min-w-[22px] h-[22px] px-1.5 rounded-full bg-red-600 text-white text-xs font-semibold flex items-center justify-center">
+                            {notAllocated.length}
+                          </span>
+                        </div>
+                        <ul className="divide-y divide-stone-200">
+                          {notAllocated.map((n) => (
+                            <li key={n.applicationId} className="px-4 py-3">
+                              <div className="flex items-baseline justify-between gap-2">
+                                <span className="text-sm font-medium">{n.studentName}</span>
+                                <span className="font-mono text-[11px] text-stone-400">{n.studentRollNumber}</span>
+                              </div>
+                              <div className="text-[11px] text-stone-500 leading-snug mt-0.5">{n.reason}</div>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </aside>
+                </div>
+              </>
+            )}
           </div>
-        )}
+          );
+        })()}
 
         {/* ══ TAB 5: FLOOR-WISE OCCUPANCY HEATMAP (WEEK 13) ══ */}
         {tab === "floor-heatmap" && (
@@ -1450,9 +1803,11 @@ export default function AdminDashboard() {
                 <div>
                   <label className="block text-xs font-semibold text-stone-600 mb-1.5">Gender Allowed</label>
                   <select value={addHostelForm.genderAllowed}
+                    disabled={Boolean(adminScope.gender)}
                     onChange={(e) => setAddHostelForm({ ...addHostelForm, genderAllowed: e.target.value })}
-                    className="input-light">
-                    <option>Male</option><option>Female</option>
+                    className="input-light disabled:opacity-70">
+                    {(!adminScope.gender || adminScope.gender === "Male") && <option>Male</option>}
+                    {(!adminScope.gender || adminScope.gender === "Female") && <option>Female</option>}
                   </select>
                 </div>
                 <div>
@@ -1736,6 +2091,64 @@ export default function AdminDashboard() {
       )}
 
       {/* ══ MODAL: DELETE CONFIRM ══ */}
+      {rejectTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/40 backdrop-blur-sm p-4" onClick={() => setRejectTarget(null)}>
+          <form
+            onSubmit={submitRejection}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md bg-white rounded-2xl shadow-xl border border-[var(--border)] overflow-hidden"
+          >
+            <div className="px-6 pt-5 pb-4 border-b border-[var(--border)]">
+              <h3 className="text-base font-black text-stone-900">Reject application</h3>
+              <p className="text-xs text-stone-500 mt-0.5">
+                {rejectTarget.studentName} · {rejectTarget.studentRollNumber} · {rejectTarget.applicationId}
+              </p>
+            </div>
+            <div className="px-6 py-5 space-y-4">
+              <div>
+                <label className="block text-xs font-semibold text-stone-600 mb-1.5">Reason</label>
+                <select
+                  required
+                  value={rejectForm.reason}
+                  onChange={(e) => setRejectForm({ ...rejectForm, reason: e.target.value })}
+                  className="input-light"
+                >
+                  <option value="" disabled>Select a reason…</option>
+                  {REJECTION_REASONS.map((r) => <option key={r} value={r}>{r}</option>)}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-stone-600 mb-1.5">
+                  Description {rejectForm.reason === "Other" ? <span className="text-red-500">(required)</span> : <span className="font-normal text-stone-400">(optional)</span>}
+                </label>
+                <textarea
+                  rows={3}
+                  maxLength={1000}
+                  required={rejectForm.reason === "Other"}
+                  value={rejectForm.note}
+                  onChange={(e) => setRejectForm({ ...rejectForm, note: e.target.value })}
+                  placeholder={rejectForm.reason === "Other" ? "Explain why this application is rejected" : "Add any details for the student"}
+                  className="input-light resize-none"
+                />
+                <p className="text-[11px] text-stone-400 mt-1">The student sees this reason in My Applications.</p>
+              </div>
+            </div>
+            <div className="px-6 py-4 bg-stone-50 border-t border-[var(--border)] flex justify-end gap-2">
+              <button type="button" onClick={() => setRejectTarget(null)} className="text-sm font-semibold px-4 py-2 rounded-xl border border-stone-200 bg-white text-stone-700 hover:bg-stone-100">
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={!rejectForm.reason || (rejectForm.reason === "Other" && !rejectForm.note.trim())}
+                className="text-sm font-semibold px-4 py-2 rounded-xl bg-red-600 text-white hover:bg-red-700 disabled:opacity-50"
+              >
+                Reject application
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
       {deleteConfirmation && (
         <div className="modal-overlay" onClick={() => setDeleteConfirmation(null)}>
           <div className="modal-card w-full max-w-sm p-7 text-center" onClick={(e) => e.stopPropagation()}>

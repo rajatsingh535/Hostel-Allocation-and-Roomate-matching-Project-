@@ -3,11 +3,13 @@ const router = express.Router();
 const authMiddleware = require("../middleware/authMiddleware");
 const adminMiddleware = require("../middleware/adminMiddleware");
 const Student = require("../models/Student");
+const { genderScope } = require("../utils/wardenScope");
 
 // GET all registered students (Admin/Warden only — used for live Recent Activity & Directory)
 router.get("/", adminMiddleware, async (req, res) => {
   try {
-    const students = await Student.find()
+    const scope = genderScope(req);
+    const students = await Student.find(scope ? { gender: scope } : {})
       .sort({ createdAt: -1 })
       .limit(50)
       .select("rollNumber name email department gender year cgpa category createdAt");

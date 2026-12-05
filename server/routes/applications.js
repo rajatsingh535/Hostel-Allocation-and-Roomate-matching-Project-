@@ -11,6 +11,18 @@ const authMiddleware = require("../middleware/authMiddleware");
 const adminMiddleware = require("../middleware/adminMiddleware");
 const studentOrAdminMiddleware = require("../middleware/studentOrAdminMiddleware");
 const { dispatchRoomAllotmentEmail } = require("../services/mailer");
+const { genderScope, forbidden } = require("../utils/wardenScope");
+
+// Reasons a warden can pick when rejecting an application.
+const REJECTION_REASONS = [
+  "Incomplete or incorrect application details",
+  "Hostel fee not paid",
+  "Documents not verified",
+  "No vacancy in the preferred hostels",
+  "Not eligible as per hostel policy",
+  "Duplicate application",
+  "Other",
+];
 
 // GET /api/applications
 // Admin sees all applications; Student sees only their own (or 403 if ?roll= differs)
@@ -21,6 +33,11 @@ router.get("/", studentOrAdminMiddleware, async (req, res) => {
 
     if (req.user && !req.admin) {
       query.studentRollNumber = req.user.rollNumber;
+    }
+    // Boys warden sees boys' applications, girls warden sees girls'; chief warden sees all.
+    if (req.admin) {
+      const scope = genderScope(req);
+      if (scope) query.gender = scope;
     }
 
     if (status && status !== "ALL") {
@@ -47,6 +64,11 @@ router.get("/", studentOrAdminMiddleware, async (req, res) => {
     console.error("[API:Applications] Error fetching applications:", err);
     res.status(500).json({ success: false, message: "Error fetching applications." });
   }
+});
+
+// GET /api/applications/rejection-reasons — the list shown in the warden's dropdown
+router.get("/rejection-reasons", (req, res) => {
+  res.json({ success: true, data: REJECTION_REASONS });
 });
 
 // GET /api/applications/my - Authenticated student's own applications
@@ -245,6 +267,30 @@ router.patch("/:id/status", adminMiddleware, async (req, res) => {
     const appDoc = await Application.findById(req.params.id);
     if (!appDoc) {
       return res.status(404).json({ success: false, message: "Application not found." });
+    }
+
+    const scope = genderScope(req);
+    if (scope && appDoc.gender !== scope) return forbidden(res, scope);
+
+    // A rejection must say why.
+    if (status === "REJECTED") {
+      const reason = typeof req.body.rejectionReason === "string" ? req.body.rejectionReason.trim() : "";
+      const note = typeof req.body.rejectionNote === "string" ? req.body.rejectionNote.trim().slice(0, 1000) : "";
+      if (!REJECTION_REASONS.includes(reason)) {
+        return res.status(400).json({ success: false, code: "REJECTION_REASON_REQUIRED", message: "Choose a reason for rejecting this application." });
+      }
+      if (reason === "Other" && !note) {
+        return res.status(400).json({ success: false, code: "REJECTION_NOTE_REQUIRED", message: "Describe the reason when choosing \"Other\"." });
+      }
+      appDoc.rejectionReason = reason;
+      appDoc.rejectionNote = note;
+      appDoc.rejectedAt = new Date();
+      appDoc.rejectedBy = (req.admin && req.admin.email) || "";
+    } else if (appDoc.status === "REJECTED") {
+      appDoc.rejectionReason = "";
+      appDoc.rejectionNote = "";
+      appDoc.rejectedAt = null;
+      appDoc.rejectedBy = "";
     }
 
     let emailNotification = null;

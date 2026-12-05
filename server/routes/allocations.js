@@ -1,96 +1,145 @@
 
 const express = require("express");
+const mongoose = require("mongoose");
 const router = express.Router();
 
 const Application = require("../models/Application");
-const Hostel = require("../models/Hostel");
-const Room = require("../models/Room");
 const Bed = require("../models/Bed");
 const Student = require("../models/Student");
 
 const { calculateCompatibility } = require("../utils/roommateMatching");
 const authMiddleware = require("../middleware/authMiddleware");
 const adminMiddleware = require("../middleware/adminMiddleware");
-const { dispatchRoomAllotmentEmail } = require("../services/mailer");
+
+const {
+  previewAllocation,
+  runAllocation,
+  getOverview,
+} = require("../services/smartAllocation");
+const AllocationDraft = require("../models/AllocationDraft");
+const { wardenScope } = require("../utils/wardenScope");
+const {
+  TIERS,
+  SCORE_WEIGHTS,
+  QUIET_ZONE_MIN_FLOOR,
+} = require("../utils/smartAllocationPlanner");
 
 // Prevent overlapping allocation runs in the same server process.
 let allocationRunInProgress = false;
 
 
-// Release a reserved bed.
-async function releaseBed(bed, application) {
-  await Bed.updateOne(
-    {
-      _id: bed._id,
-      isOccupied: true,
-      "occupiedBy.rollNumber": application.studentRollNumber
-    },
-    {
-      $set: { isOccupied: false },
-      $unset: { occupiedBy: 1 }
+// Read and validate the shared request body for preview / run.
+function readAllocationRequest(req) {
+  const body = req.body || {};
+
+  if (body.applicationId !== undefined) {
+    if (typeof body.applicationId !== "string" || !body.applicationId.trim()) {
+      return { error: "A valid application ID is required." };
     }
-  );
+  }
+
+  for (const field of ["academicYear", "semester"]) {
+    if (body[field] !== undefined && (typeof body[field] !== "string" || body[field].length > 20)) {
+      return { error: `${field} must be a short text value.` };
+    }
+  }
+
+  const session = {};
+  if (body.academicYear) session.academicYear = body.academicYear.trim();
+  if (body.semester) session.semester = body.semester.trim();
+
+  return {
+    applicationId: body.applicationId ? body.applicationId.trim() : undefined,
+    options: {
+      // Off by default: students only get hostels they asked for.
+      fallbackToAnyHostel: body.fallbackToAnyHostel === true,
+    },
+    session,
+    runBy: (req.admin && (req.admin.email || String(req.admin.adminId))) || "",
+    // Boys / girls hostel wardens only ever see and allocate their own side.
+    gender: wardenScope(req.admin).gender,
+  };
 }
 
 
-// Clear the room gender only when the room has no occupied beds.
-async function clearRoomGenderIfEmpty(roomId, gender) {
-  const occupiedBeds = await Bed.countDocuments({
-    roomId,
-    isOccupied: true
+// GET /api/allocations/engine
+// Describe the 8 tiers and room-scoring weights (used by the admin dashboard).
+router.get("/engine", adminMiddleware, (req, res) => {
+  res.json({
+    success: true,
+    data: {
+      tiers: Object.entries(TIERS).map(([tier, t]) => ({ tier: Number(tier), ...t })),
+      scoreWeights: SCORE_WEIGHTS,
+      quietZoneMinFloor: QUIET_ZONE_MIN_FLOOR,
+      ordering: "Tier (1 first), then higher CGPA, then earlier submission.",
+    },
   });
+});
 
-  if (occupiedBeds === 0) {
-    await Room.updateOne(
-      {
-        _id: roomId,
-        occupancyGender: gender
-      },
-      {
-        $set: { occupancyGender: null }
-      }
-    );
+
+// GET /api/allocations/overview?fallbackToAnyHostel=true
+// Everything the Smart Allocation tab shows on open: current allocations,
+// where pending students would go, and the floor map. Read-only.
+router.get("/overview", adminMiddleware, async (req, res) => {
+  try {
+    const scope = wardenScope(req.admin);
+    const data = await getOverview({
+      options: { fallbackToAnyHostel: req.query.fallbackToAnyHostel === "true" },
+      gender: scope.gender,
+    });
+    return res.json({ success: true, data: { ...data, scope } });
+  } catch (err) {
+    console.error("[API:Allocations] Overview failed:", err);
+    return res.status(500).json({ success: false, message: "Could not load the allocation overview." });
   }
-}
+});
 
 
-// Restore completed allocation steps if allocation fails.
-async function rollbackAllocation({
-  bed,
-  room,
-  hostel,
-  application,
-  roomCountUpdated,
-  hostelCountUpdated
-}) {
-  if (hostelCountUpdated) {
-    await Hostel.updateOne(
-      { _id: hostel._id },
-      { $inc: { availableCapacity: 1 } }
-    );
+// POST /api/allocations/preview
+// Dry run: build the full plan without reserving any bed. Saved as a DRAFT for audit.
+router.post("/preview", adminMiddleware, async (req, res) => {
+  const request = readAllocationRequest(req);
+  if (request.error) {
+    return res.status(400).json({ success: false, message: request.error });
   }
 
-  if (roomCountUpdated) {
-    await Room.updateOne(
-      { _id: room._id },
-      { $inc: { availableBeds: 1 } }
-    );
+  try {
+    const data = await previewAllocation(request);
+    return res.json({
+      success: true,
+      message: `Preview: ${data.allocated.length} would be allocated, ${data.notAllocated.length} would not.`,
+      data,
+    });
+  } catch (err) {
+    console.error("[API:Allocations] Preview failed:", err);
+    return res.status(500).json({ success: false, message: "Allocation preview failed." });
   }
-
-  if (bed) {
-    await releaseBed(bed, application);
-  }
-
-  await clearRoomGenderIfEmpty(
-    room._id,
-    application.gender
-  );
-}
+});
 
 
 // POST /api/allocations/run
-// Allocate rooms according to student preferences.
+// Run the 8-tier Smart Allocation Engine and reserve beds.
+// Body (all optional): { applicationId, fallbackToAnyHostel, dryRun, academicYear, semester }
 router.post("/run", adminMiddleware, async (req, res) => {
+  const request = readAllocationRequest(req);
+  if (request.error) {
+    return res.status(400).json({ success: false, message: request.error });
+  }
+
+  if (req.body && req.body.dryRun === true) {
+    try {
+      const data = await previewAllocation(request);
+      return res.json({
+        success: true,
+        dryRun: true,
+        message: `Dry run: ${data.allocated.length} would be allocated, ${data.notAllocated.length} would not.`,
+        data,
+      });
+    } catch (err) {
+      console.error("[API:Allocations] Dry run failed:", err);
+      return res.status(500).json({ success: false, message: "Allocation preview failed." });
+    }
+  }
 
   if (allocationRunInProgress) {
     return res.status(409).json({
@@ -101,322 +150,13 @@ router.post("/run", adminMiddleware, async (req, res) => {
 
   allocationRunInProgress = true;
 
-  const results = {
-    allocated: [],
-    notAllocated: []
-  };
-
   try {
-    const filter = {
-      status: { $in: ["SUBMITTED", "UNDER_REVIEW"] }
-    };
-
-    if (req.body.applicationId !== undefined) {
-      if (
-        typeof req.body.applicationId !== "string" ||
-        !req.body.applicationId.trim()
-      ) {
-        return res.status(400).json({
-          success: false,
-          message: "A valid application ID is required."
-        });
-      }
-
-      filter.applicationId = req.body.applicationId.trim();
-    }
-
-    const applications = await Application.find(filter)
-      .sort({ cgpa: -1, submittedAt: 1 });
-
-    for (const application of applications) {
-      const preferences = [...(application.preferences || [])]
-        .sort((a, b) => a.priority - b.priority);
-
-      let assigned = null;
-      let applicationChanged = false;
-
-      for (const preference of preferences) {
-        const hostelQuery = preference.hostelId
-          ? { _id: preference.hostelId }
-          : preference.hostelCode
-            ? { code: preference.hostelCode.toUpperCase() }
-            : preference.hostelName
-              ? { name: preference.hostelName }
-              : null;
-
-        if (!hostelQuery) continue;
-
-        const hostel = await Hostel.findOne(hostelQuery);
-
-        if (!hostel) continue;
-
-        if (
-          hostel.genderAllowed !== "Co-ed" &&
-          hostel.genderAllowed !== application.gender
-        ) {
-          continue;
-        }
-
-        const roomQuery = {
-          hostelId: hostel._id,
-          availableBeds: { $gt: 0 }
-        };
-
-        if (preference.roomType) {
-          roomQuery.roomType = preference.roomType;
-        }
-
-        if (
-          preference.acPreference &&
-          preference.acPreference !== "Either"
-        ) {
-          roomQuery.acType = preference.acPreference;
-        }
-
-        if (
-          application.specialAccommodations &&
-          /ground|mobility|wheelchair|accessible/i.test(
-            application.specialAccommodations
-          )
-        ) {
-          roomQuery.isPwDAccessible = true;
-        }
-
-        const rooms = await Room.find(roomQuery)
-          .sort({ floor: 1, roomNumber: 1 });
-
-        for (const room of rooms) {
-
-          // Atomically lock the room to the student's gender.
-          const lockedRoom = await Room.findOneAndUpdate(
-            {
-              _id: room._id,
-              availableBeds: { $gt: 0 },
-              $or: [
-                { occupancyGender: null },
-                { occupancyGender: application.gender }
-              ]
-            },
-            {
-              $set: {
-                occupancyGender: application.gender
-              }
-            },
-            {
-              new: true
-            }
-          );
-
-          if (!lockedRoom) continue;
-
-          let bed = null;
-          let roomCountUpdated = false;
-          let hostelCountUpdated = false;
-
-          try {
-            // Atomically reserve an unoccupied bed.
-            bed = await Bed.findOneAndUpdate(
-              {
-                roomId: room._id,
-                isOccupied: false
-              },
-              {
-                $set: {
-                  isOccupied: true,
-                  occupiedBy: {
-                    rollNumber: application.studentRollNumber,
-                    name: application.studentName,
-                    department: application.department,
-                    gender: application.gender
-                  }
-                }
-              },
-              {
-                new: true,
-                sort: { bedNumber: 1 },
-                runValidators: true
-              }
-            );
-
-            if (!bed) {
-              await clearRoomGenderIfEmpty(
-                room._id,
-                application.gender
-              );
-              continue;
-            }
-
-            // Atomically decrease room availability.
-            const roomUpdate = await Room.updateOne(
-              {
-                _id: room._id,
-                availableBeds: { $gt: 0 },
-                occupancyGender: application.gender
-              },
-              {
-                $inc: { availableBeds: -1 }
-              }
-            );
-
-            if (roomUpdate.modifiedCount !== 1) {
-              const error = new Error("Room capacity update failed.");
-              error.code = "ALLOCATION_CONFLICT";
-              throw error;
-            }
-
-            roomCountUpdated = true;
-
-            // Atomically decrease hostel availability.
-            const hostelUpdate = await Hostel.updateOne(
-              {
-                _id: hostel._id,
-                availableCapacity: { $gt: 0 }
-              },
-              {
-                $inc: { availableCapacity: -1 }
-              }
-            );
-
-            if (hostelUpdate.modifiedCount !== 1) {
-              const error = new Error("Hostel capacity update failed.");
-              error.code = "ALLOCATION_CONFLICT";
-              throw error;
-            }
-
-            hostelCountUpdated = true;
-
-            // Update only if the application is still pending.
-            const updatedApplication =
-              await Application.findOneAndUpdate(
-                {
-                  _id: application._id,
-                  status: {
-                    $in: ["SUBMITTED", "UNDER_REVIEW"]
-                  }
-                },
-                {
-                  $set: {
-                    status: "ALLOCATED",
-                    assignedHostelId: hostel._id,
-                    assignedHostelName: hostel.name,
-                    assignedRoomId: room._id,
-                    assignedRoomNumber: room.roomNumber,
-                    assignedBedNumber: String(bed.bedNumber),
-                    allocatedAt: new Date()
-                  }
-                },
-                {
-                  new: true,
-                  runValidators: true
-                }
-              );
-
-            if (!updatedApplication) {
-              applicationChanged = true;
-
-              const error = new Error(
-                "Application status changed during allocation."
-              );
-
-              error.code = "ALLOCATION_CONFLICT";
-              throw error;
-            }
-
-            // Send official LPU approval email with room number, AC/Non-AC, vacant seats & existing roommates
-            const emailNotification = await dispatchRoomAllotmentEmail({
-              studentName: application.studentName,
-              studentRollNumber: application.studentRollNumber,
-              studentEmail: application.studentEmail,
-              applicationId: application.applicationId,
-              hostel,
-              room,
-              bedNumber: String(bed.bedNumber),
-              pref: preference,
-              type: application.bookingMode === "group" ? "GROUP_BOOKING_APPROVAL" : "BOOKING_APPROVAL",
-              bookingLabel: application.bookingMode === "group" ? "Group Booking" : "Booking",
-            });
-
-            if (emailNotification) {
-              await Application.updateOne(
-                { _id: application._id },
-                {
-                  $set: {
-                    approvalEmail: {
-                      sent: Boolean(emailNotification.sent),
-                      mode: emailNotification.mode || "",
-                      to: emailNotification.to || "",
-                      subject: emailNotification.subject || "",
-                      previewUrl: emailNotification.previewUrl || "",
-                      sentAt: emailNotification.sentAt || new Date(),
-                    },
-                  },
-                }
-              );
-            }
-
-            assigned = {
-              applicationId: application.applicationId,
-              studentRollNumber: application.studentRollNumber,
-              studentName: application.studentName,
-              hostel: hostel.name,
-              roomNumber: room.roomNumber,
-              bedNumber: String(bed.bedNumber),
-              preferencePriority: preference.priority,
-              emailNotification
-            };
-
-            break;
-
-          } catch (error) {
-
-            // Perform rollback only once.
-            await rollbackAllocation({
-              bed,
-              room,
-              hostel,
-              application,
-              roomCountUpdated,
-              hostelCountUpdated
-            });
-
-            if (error.code === "ALLOCATION_CONFLICT") {
-              if (applicationChanged) break;
-              continue;
-            }
-
-            throw error;
-          }
-        }
-
-        if (assigned || applicationChanged) break;
-      }
-
-      if (assigned) {
-        results.allocated.push(assigned);
-      } else if (applicationChanged) {
-        results.notAllocated.push({
-          applicationId: application.applicationId,
-          studentRollNumber: application.studentRollNumber,
-          studentName: application.studentName,
-          reason: "Application status changed during allocation."
-        });
-      } else {
-        results.notAllocated.push({
-          applicationId: application.applicationId,
-          studentRollNumber: application.studentRollNumber,
-          studentName: application.studentName,
-          reason:
-            "No available bed matched the student's hostel, room, AC, gender, and accessibility preferences."
-        });
-      }
-    }
-
+    const data = await runAllocation(request);
     return res.json({
       success: true,
-      message: `Allocation run complete: ${results.allocated.length} allocated, ${results.notAllocated.length} not allocated.`,
-      data: results
+      message: `Allocation run complete: ${data.allocated.length} allocated, ${data.notAllocated.length} not allocated.`,
+      data,
     });
-
   } catch (err) {
     console.error("[API:Allocations] Allocation run failed:", err);
 
@@ -425,9 +165,43 @@ router.post("/run", adminMiddleware, async (req, res) => {
       message:
         "Allocation failed. Check the server logs and current bed occupancy before retrying."
     });
-
   } finally {
     allocationRunInProgress = false;
+  }
+});
+
+
+// GET /api/allocations/drafts
+// Recent previews (DRAFT) and runs (PUBLISHED), newest first, without the per-student list.
+router.get("/drafts", adminMiddleware, async (req, res) => {
+  try {
+    const limit = Math.min(50, Math.max(1, Number(req.query.limit) || 10));
+    const drafts = await AllocationDraft.find({}, { assignments: 0, unallocated: 0 })
+      .sort({ createdAt: -1 })
+      .limit(limit)
+      .lean();
+    return res.json({ success: true, count: drafts.length, data: drafts });
+  } catch (err) {
+    console.error("[API:Allocations] Draft list failed:", err);
+    return res.status(500).json({ success: false, message: "Could not load allocation history." });
+  }
+});
+
+
+// GET /api/allocations/drafts/:id
+router.get("/drafts/:id", adminMiddleware, async (req, res) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ success: false, message: "Invalid draft ID." });
+    }
+    const draft = await AllocationDraft.findById(req.params.id).lean();
+    if (!draft) {
+      return res.status(404).json({ success: false, message: "Allocation draft not found." });
+    }
+    return res.json({ success: true, data: draft });
+  } catch (err) {
+    console.error("[API:Allocations] Draft fetch failed:", err);
+    return res.status(500).json({ success: false, message: "Could not load allocation draft." });
   }
 });
 

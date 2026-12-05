@@ -143,6 +143,27 @@ const ApplicationSchema = new mongoose.Schema(
       type: Date,
       default: null
     },
+    rejectionReason: {
+      type: String,
+      trim: true,
+      default: "",
+      maxlength: 200
+    },
+    rejectionNote: {
+      type: String,
+      trim: true,
+      default: "",
+      maxlength: 1000
+    },
+    rejectedAt: {
+      type: Date,
+      default: null
+    },
+    rejectedBy: {
+      type: String,
+      trim: true,
+      default: ""
+    },
     status: {
       type: String,
       enum: ["DRAFT", "SUBMITTED", "UNDER_REVIEW", "ALLOCATED", "REJECTED"],

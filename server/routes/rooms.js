@@ -5,6 +5,7 @@ const Room = require("../models/Room");
 const Bed = require("../models/Bed");
 const Hostel = require("../models/Hostel");
 const adminMiddleware = require("../middleware/adminMiddleware");
+const { genderScope, canManageHostel, forbidden } = require("../utils/wardenScope");
 // GET /api/rooms
 router.get("/", async (req, res) => {
   try {
@@ -44,6 +45,12 @@ router.get("/", async (req, res) => {
 // DELETE /api/rooms/:id
 router.delete("/:id", adminMiddleware, async (req, res) => {
   try {
+    const scope = genderScope(req);
+    if (scope) {
+      const target = await Room.findById(req.params.id).lean();
+      const owner = target ? await Hostel.findById(target.hostelId).lean() : null;
+      if (!canManageHostel(scope, owner)) return forbidden(res, scope);
+    }
     const room = await Room.findById(req.params.id);
 
     if (!room) {

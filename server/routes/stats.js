@@ -5,6 +5,7 @@ const Room = require("../models/Room");
 const Bed = require("../models/Bed");
 const Application = require("../models/Application");
 const adminMiddleware = require("../middleware/adminMiddleware");
+const { genderScope, hostelFilter } = require("../utils/wardenScope");
 
 router.get("/", async (req, res) => {
   try {
@@ -42,8 +43,8 @@ router.get("/", async (req, res) => {
 // GET /api/stats/heatmap — Week 13 Floor-Wise Occupancy Heatmap across all LPU Hostels
 router.get("/heatmap", adminMiddleware, async (req, res) => {
   try {
-    const hostels = await Hostel.find().sort({ code: 1 }).lean();
-    const rooms = await Room.find().lean();
+    const hostels = await Hostel.find(hostelFilter(genderScope(req))).sort({ code: 1 }).lean();
+    const rooms = await Room.find({ hostelId: { $in: hostels.map((h) => h._id) } }).lean();
 
     const heatmap = hostels.map((h) => {
       const hRooms = rooms.filter((r) => String(r.hostelId) === String(h._id));
@@ -106,7 +107,8 @@ router.get("/heatmap", adminMiddleware, async (req, res) => {
 // GET /api/stats/export-csv — Week 13 Exportable CSV Report for Chief Warden
 router.get("/export-csv", adminMiddleware, async (req, res) => {
   try {
-    const applications = await Application.find().sort({ submittedAt: -1 }).lean();
+    const scope = genderScope(req);
+    const applications = await Application.find(scope ? { gender: scope } : {}).sort({ submittedAt: -1 }).lean();
     const headers = [
       "Application ID",
       "Roll Number",

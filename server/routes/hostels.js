@@ -4,6 +4,7 @@ const Hostel = require("../models/Hostel");
 const Room = require("../models/Room");
 const Bed = require("../models/Bed");
 const adminMiddleware = require("../middleware/adminMiddleware");
+const { genderScope, hostelFilter, canManageHostel, forbidden } = require("../utils/wardenScope");
 
 // GET /api/hostels  — list all with room stats & AC / Non-AC breakdown
 router.get("/", async (req, res) => {
@@ -11,6 +12,12 @@ router.get("/", async (req, res) => {
     const { gender, search } = req.query;
     const query = {};
     if (gender && gender !== "All") query.genderAllowed = gender;
+    // A boys / girls warden only ever sees their own hostels.
+    const scope = genderScope(req);
+    if (scope) {
+      if (gender && gender !== "All" && gender !== scope) return res.json({ success: true, count: 0, data: [] });
+      Object.assign(query, hostelFilter(scope));
+    }
     if (search) {
       query.$or = [
         { name: { $regex: search, $options: "i" } },
@@ -66,6 +73,8 @@ router.get("/:id/rooms", adminMiddleware, async (req, res) => {
   try {
     const { id } = req.params;
     const { roomType, acType } = req.query;
+    const scope = genderScope(req);
+    if (scope && !canManageHostel(scope, await Hostel.findById(id).lean())) return forbidden(res, scope);
     const query = { hostelId: id };
     if (roomType && roomType !== "All") query.roomType = roomType;
     if (acType && acType !== "All") query.acType = acType;
@@ -88,6 +97,9 @@ router.get("/:id/rooms", adminMiddleware, async (req, res) => {
 // POST /api/hostels  — create a new hostel
 router.post("/", adminMiddleware, async (req, res) => {
   try {
+    const scope = genderScope(req);
+    if (scope && req.body.genderAllowed && req.body.genderAllowed !== scope) return forbidden(res, scope);
+    if (scope && !req.body.genderAllowed) req.body.genderAllowed = scope;
     const {
       name, code, genderAllowed, campusLocation,
       totalCapacity, availableCapacity, amenities, description,
@@ -124,6 +136,8 @@ router.post("/", adminMiddleware, async (req, res) => {
 // POST /api/hostels/:id/rooms  — add a room to a hostel
 router.post("/:id/rooms", adminMiddleware, async (req, res) => {
   try {
+    const scope = genderScope(req);
+    if (scope && !canManageHostel(scope, await Hostel.findById(req.params.id).lean())) return forbidden(res, scope);
     const hostel = await Hostel.findById(req.params.id);
     if (!hostel) return res.status(404).json({ success: false, message: "Hostel not found." });
 
@@ -183,6 +197,8 @@ router.post("/:id/rooms", adminMiddleware, async (req, res) => {
 // DELETE /api/hostels/:id  — delete hostel + all its rooms + beds
 router.delete("/:id", adminMiddleware, async (req, res) => {
   try {
+    const scope = genderScope(req);
+    if (scope && !canManageHostel(scope, await Hostel.findById(req.params.id).lean())) return forbidden(res, scope);
     const hostel = await Hostel.findById(req.params.id);
     if (!hostel) return res.status(404).json({ success: false, message: "Hostel not found." });
 

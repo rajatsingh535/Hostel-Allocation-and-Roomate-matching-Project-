@@ -327,67 +327,24 @@ module.exports = router;
 
 ### 4. Allocation Routes (routes/allocations.js)
 
-```javascript
-const router = require("express").Router();
-const Application = require("../models/Application");
-const Room = require("../models/Room");
+The route is thin. The 8-tier algorithm lives in `server/utils/smartAllocationPlanner.js` and the database work lives in `server/services/smartAllocation.js`. See [`SMART_ALLOCATION.md`](SMART_ALLOCATION.md) for the full algorithm.
 
-// POST run allocation algorithm
-router.post("/run", async (req, res) => {
+```javascript
+// POST /api/allocations/preview  → plan only, saved as an AllocationDraft (DRAFT)
+// POST /api/allocations/run      → plan + atomic commit, saved as PUBLISHED
+router.post("/run", adminMiddleware, async (req, res) => {
+  const request = readAllocationRequest(req);        // validates applicationId, fallbackToAnyHostel…
+  if (allocationRunInProgress) return res.status(409).json({ … });
+  allocationRunInProgress = true;
   try {
-    const applications = await Application.find({ status: "Pending" });
-    const rooms = await Room.find({ $expr: { $lt: ["$occupancy", "$capacity"] } });
-    
-    // 8-tier priority allocation
-    const priorityQueue = sortByPriority(applications);
-    
-    let allocated = 0;
-    
-    for (const app of priorityQueue) {
-      const suitableRoom = findSuitableRoom(rooms, app);
-      
-      if (suitableRoom) {
-        app.status = "Allocated";
-        suitableRoom.students.push(app.studentRollNumber);
-        suitableRoom.occupancy++;
-        
-        await app.save();
-        await suitableRoom.save();
-        
-        allocated++;
-      }
-    }
-    
-    res.json({
-      success: true,
-      message: "Allocation completed",
-      stats: {
-        total: applications.length,
-        allocated,
-        pending: applications.length - allocated
-      }
-    });
-  } catch (error) {
-    res.status(500).json({ success: false, message: error.message });
+    const data = await runAllocation(request);        // { allocated, notAllocated, summary, draftId }
+    res.json({ success: true, message: `…`, data });
+  } finally {
+    allocationRunInProgress = false;
   }
 });
-
-function sortByPriority(applications) {
-  // 8-tier priority logic
-  return applications.sort((a, b) => {
-    // Priority 1: Group bookings
-    if (a.friendRollNumbers?.length > 0 && !b.friendRollNumbers?.length) return -1;
-    if (!a.friendRollNumbers?.length && b.friendRollNumbers?.length > 0) return 1;
-    
-    // Priority 2-5: Preferences
-    // ... (detailed logic)
-    
-    return 0;
-  });
-}
-
-module.exports = router;
 ```
+
 
 ## 🔒 Security
 

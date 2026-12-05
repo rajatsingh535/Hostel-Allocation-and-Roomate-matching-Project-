@@ -8,6 +8,7 @@ const Bed = require("../models/Bed");
 const Student = require("../models/Student");
 const authMiddleware = require("../middleware/authMiddleware");
 const adminMiddleware = require("../middleware/adminMiddleware");
+const { genderScope, hostelFilter } = require("../utils/wardenScope");
 const {
   getSmtpConfig,
   updateSmtpConfig,
@@ -33,7 +34,13 @@ router.get("/my", authMiddleware, async (req, res) => {
 // GET /api/emails/logs - Admin: list all dispatched approval emails across all students
 router.get("/logs", adminMiddleware, async (req, res) => {
   try {
-    const logs = await EmailLog.find({})
+    const scope = genderScope(req);
+    const logFilter = {};
+    if (scope) {
+      const codes = await Hostel.find(hostelFilter(scope)).distinct("code");
+      logFilter.hostelCode = { $in: codes };
+    }
+    const logs = await EmailLog.find(logFilter)
       .sort({ sentAt: -1 })
       .limit(100)
       .lean();
@@ -175,6 +182,8 @@ router.post("/send-bulk", adminMiddleware, async (req, res) => {
         ? { status: "ALLOCATED" }
         : { status: { $in: ["ALLOCATED", "SUBMITTED", "UNDER_REVIEW"] } };
 
+    const mailScope = genderScope(req);
+    if (mailScope) appFilter.gender = mailScope;
     const applications = await Application.find(appFilter).sort({ submittedAt: -1 }).lean();
     const results = [];
     const notifiedRolls = new Set();

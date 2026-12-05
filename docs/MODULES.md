@@ -289,81 +289,60 @@ GET /api/friend-requests/groups/:rollNo  # Get user's groups
 
 ## 🎯 Module 6: Smart Allocation Algorithm
 
-**Owner:** Aditi (Backend) + Yash (Database)  
-**Priority:** Critical  
-**Status:** ✅ Complete
-
-### Responsibilities
-- 8-tier priority system
-- Preference matching
-- Group prioritization
-- Fair allocation logic
+**Owner:** Aditi (Backend) + Yash (Database)
+**Priority:** Critical
+**Status:** ✅ Complete — full write-up in [`docs/SMART_ALLOCATION.md`](SMART_ALLOCATION.md)
 
 ### Files
 ```
 Backend:
-├── server/routes/allocations.js
+├── server/utils/smartAllocationPlanner.js   # 8-tier planner + room scoring (no DB access)
+├── server/services/smartAllocation.js       # load snapshot, atomic commit, group rollback, emails
+├── server/routes/allocations.js             # preview / run / engine / drafts endpoints
+├── server/seed_smart_allocation_demo.js     # demo applicants for the presentation
+└── server/test_smart_allocation.js          # 58 automated checks
 
 Database:
-├── applications collection
-├── rooms collection
+├── applications, rooms, beds, hostels, roommateprofiles
+└── allocationdrafts                          # audit trail of every preview and run
 ```
 
-### 8-Tier Priority System
+### 8-Tier Priority System (most-constrained first; inside a tier: CGPA ↓, then submission time ↑)
 
-**Tier 1:** Group bookings with full availability  
-- Groups of 2-4 students
-- All members have pending applications
-- Hostel has available rooms matching group size
+| Tier | Who |
+|---|---|
+| 1 | Accessibility (PwD) requests |
+| 2 | Complete group bookings (all friends applied, fits one room) |
+| 3 | Partial / large group bookings (placed on the same floor) |
+| 4 | Floor preference (roommate profile) |
+| 5 | Quiet zone / intensive study (floors 7–9) |
+| 6 | Roommate profile filled (lifestyle matching) |
+| 7 | Specific room preference (AC / Non-AC) |
+| 8 | General pool (CGPA merit) |
 
-**Tier 2:** Students with accepted friend requests  
-- Friend requests accepted
-- Not yet formed into a group
-- Higher CGPA gets priority
-
-**Tier 3:** Floor preference matches  
-- Student's floor preference matches available rooms
-- Exact floor match prioritized
-
-**Tier 4:** Quiet zone preferences  
-- Students requesting quiet zones
-- Allocated to quiet zone rooms when available
-
-**Tier 5:** Study-focused preferences  
-- Students wanting study-focused environment
-- Allocated to designated study rooms
-
-**Tier 6:** Partial group availability  
-- Group exists but not enough beds together
-- Members allocated to nearby rooms
-
-**Tier 7:** Single bookings with preferences  
-- Individual students with some preferences
-- Best effort matching
-
-**Tier 8:** General pool  
-- No specific preferences
-- CGPA-based allocation
-- First-come-first-served within CGPA bands
+### Room choice
+Preferences are tried in order. Inside a preferred hostel, each fitting room is scored on lifestyle compatibility with current occupants (40), floor preference (15), quiet zone (10), packing (10) and peer affinity (10). PwD rooms are held back for students who need them (−25).
 
 ### API Endpoints
 ```
-POST /api/allocations/run  # Run allocation algorithm
-GET  /api/allocations      # Get allocation results
+GET  /api/allocations/overview    # what the dashboard shows on open (read-only)
+POST /api/allocations/preview     # dry run, saves a DRAFT
+POST /api/allocations/run         # allocate and reserve beds (dryRun: true = preview)
+GET  /api/allocations/engine      # tiers and weights
+GET  /api/allocations/drafts      # history of previews and runs
+GET  /api/allocations/drafts/:id  # one run in detail
 ```
 
 ### Allocation Process
 ```
-1. Fetch all pending applications
-2. Fetch all available rooms
-3. Sort applications by 8-tier priority
-4. For each application:
-   a. Find suitable room based on preferences
-   b. Check capacity
-   c. Allocate if match found
-   d. Update application status
-   e. Update room occupancy
-5. Return statistics
+1. Load pending applications, free rooms, current occupants, roommate profiles
+2. Merge group bookings into units (union-find; same gender only)
+3. Sort units by tier → CGPA → submission time
+4. For each unit: try each preference in order; pick the best-scoring room
+   (groups: one room → same floor → individually)
+5. Preview: save the plan as a DRAFT. Run: reserve beds atomically,
+   all-or-nothing per group, then send approval emails
+6. Return the summary, per-student reasons, and the not-allocated list with reasons
 ```
 
 ---

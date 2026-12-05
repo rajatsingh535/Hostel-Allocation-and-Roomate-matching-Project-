@@ -9,6 +9,7 @@ const authMiddleware = require("../middleware/authMiddleware");
 const adminMiddleware = require("../middleware/adminMiddleware");
 const studentOrAdminMiddleware = require("../middleware/studentOrAdminMiddleware");
 const { dispatchRoomAllotmentEmail } = require("../services/mailer");
+const { genderScope, forbidden } = require("../utils/wardenScope");
 
 // @route   GET /api/room-swaps
 // @desc    Get room swap requests (Admin sees all; Student sees only own)
@@ -24,6 +25,8 @@ router.get("/", studentOrAdminMiddleware, async (req, res) => {
     } else {
       if (roll) filter.requestedByRoll = roll;
       if (gender) filter.requestedByGender = gender;
+      const scope = genderScope(req);
+      if (scope) filter.requestedByGender = scope;
     }
     
     const swaps = await RoomSwap.find(filter)
@@ -215,6 +218,9 @@ router.put("/:id/status", adminMiddleware, async (req, res) => {
         message: "Room swap request not found",
       });
     }
+
+    const scope = genderScope(req);
+    if (scope && swap.requestedByGender !== scope) return forbidden(res, scope);
     
     swap.status = status || swap.status;
     swap.adminNotes = adminNotes || swap.adminNotes;
